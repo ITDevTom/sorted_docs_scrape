@@ -1,332 +1,224 @@
-!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+from __future__ import annotations
 
-import os
+import argparse
 import json
-import time
-import gzip
-import io
+import logging
 import re
-import requests
 from collections import Counter
-from urllib.parse import urlparse, urljoin
-from urllib import robotparser
+from dataclasses import dataclass
+from typing import Iterable, List, Optional
+from urllib.parse import urljoin, urlparse
+from xml.etree import ElementTree as ET
+
+import requests
 from bs4 import BeautifulSoup
-
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
-
-# -------------------------------------------------------------------
-# Config
-# -------------------------------------------------------------------
-SITEMAP_URL = "https://docs.sorted.com/sitemap.xml"
-OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_FILE = os.path.join(OUTPUT_DIR, "sorted_docs_index.json")
-ERRORS_FILE = os.path.join(OUTPUT_DIR, "sorted_docs_errors.json")
-
-# Crawl politeness
-REQUEST_DELAY_SEC = float(os.getenv("REQUEST_DELAY_SEC", "0.5"))
-USE_SELENIUM = os.getenv("USE_SELENIUM", "1") == "1"
-
-# Skip obvious non-HTML assets by extension
-EXCLUDE_EXTENSIONS = {
-    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
-    ".ico", ".bmp", ".mp4", ".mp3", ".avi", ".mov",
-    ".zip", ".gz", ".rar", ".7z", ".tar", ".tgz",
-    ".css", ".js", ".map", ".woff", ".woff2", ".ttf", ".eot"
-}
-
-# Derive origin for absolute URL handling
-parsed_origin = urlparse(SITEMAP_URL)
-ORIGIN = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
-
-# -------------------------------------------------------------------
-# Helpers
-# -------------------------------------------------------------------
-def to_absolute(u: str) -> str:
-    """Normalize sitemap URL entries to absolute URLs."""
-    if not u:
-        return ORIGIN + "/"
-    u = u.strip()
-    if u.startswith("//"):  # protocol-relative
-        return f"{parsed_origin.scheme}:{u}"
-    if u.startswith("http://") or u.startswith("https://"):
-        return u
-    # bare path or relative — join to origin
-    return urljoin(ORIGIN, u)
+from dotenv import load_dotenv
+from pydantic import BaseModel
+from requests import Response
 
 
-def setup_driver():
-    if not USE_SELENIUM:
-        print("⚙️  USE_SELENIUM=0 — using requests/BS4 only")
-        return None
-    print("🛠 Setting up Selenium Chrome driver...")
-    options = Options()
-    options.add_argument("--headless=new")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    # Adjust these paths to your environment if needed
-    options.binary_location = "/usr/bin/chromium-browser"
-    service = Service("/usr/bin/chromedriver")
-    driver = webdriver.Chrome(service=service, options=options)
-    print("✅ Driver setup complete")
-    return driver
+USER_AGENT = (
+    "sorted-docs-scraper/0.1 (+https://github.com/ITDevTom/sorted_docs_scrape)"
+)
+REQUEST_TIMEOUT = 20
+KEYWORD_COUNT = 15
 
 
-def _get_xml(url: str) -> bytes:
-    print(f"🌐 GET {url}")
-    resp = requests.get(url, timeout=20, headers={"Accept": "application/xml,text/xml,*/*"})
-    print(f"📡 Status: {resp.status_code} | {len(resp.content)} bytes")
-    resp.raise_for_status()
-    content = resp.content
-    if url.lower().endswith(".gz"):
-        print("🗜 Decompressing .gz sitemap...")
-        content = gzip.GzipFile(fileobj=io.BytesIO(content)).read()
-    return content
+class Heading(BaseModel):
+    tag: str
+    text: str
 
 
-def _parse_sitemap(xml_bytes: bytes):
-    """
-    Returns either:
-      - ('index', [child_sitemap_urls])
-      - ('urlset', [(loc, lastmod_or_None), ...])
-    """
-    soup = BeautifulSoup(xml_bytes, "xml")
-    if soup.find("sitemapindex"):
-        children = [loc.get_text(strip=True) for loc in soup.find_all("loc")]
-        return "index", children
-    urls = []
-    for url in soup.find_all("url"):
-        loc = url.find("loc").get_text(strip=True) if url.find("loc") else None
-        lastmod = url.find("lastmod").get_text(strip=True) if url.find("lastmod") else None
-        if loc:
-            urls.append((loc, lastmod))
-    return "urlset", urls
-
-def collect_all_sitemap_urls(root_url: str):
-    print(f"📥 Fetching root sitemap: {root_url}")
-    xml = _get_xml(root_url)
-    kind, data = _parse_sitemap(xml)
-
-    urls_with_lastmod = []
-    to_expand = []
-
-    if kind == "index":
-        to_expand.extend(data)
-        print(f"🧭 Root is an index with {len(to_expand)} child sitemaps")
-    else:
-        urls_with_lastmod.extend(data)
-        print(f"🔗 Root URL set contains {len(urls_with_lastmod)} URLs")
-
-    # Expand children (and grandchildren if they’re also indexes)
-    for i, sm in enumerate(to_expand, 1):
-        print(f"   [{i}/{len(to_expand)}] ⬇️ Child sitemap: {sm}")
-        try:
-            xml = _get_xml(sm)
-            k, d = _parse_sitemap(xml)
-            if k == "index":
-                print(f"      ↪️ Child is an index with {len(d)} grandchildren")
-                for j, sm2 in enumerate(d, 1):
-                    print(f"         [{j}/{len(d)}] ⬇️ Grandchild: {sm2}")
-                    gxml = _get_xml(sm2)
-                    gk, gd = _parse_sitemap(gxml)
-                    if gk == "urlset":
-                        urls_with_lastmod.extend(gd)
-            else:
-                urls_with_lastmod.extend(d)
-        except Exception as e:
-            print(f"   ❌ Failed to expand sitemap {sm}: {e}")
-
-    # Deduplicate while preferring entries with lastmod
-    by_url = {}
-    for loc, lastmod in urls_with_lastmod:
-        if loc not in by_url or (lastmod and not by_url[loc]):
-            by_url[loc] = lastmod
-
-    # Make every URL absolute
-    final = [(to_absolute(u), by_url[u]) for u in sorted(by_url.keys())]
-    print(f"📊 Collected {len(final)} total URLs (absolute) before filtering")
-
-    # Diagnostics
-    print("🧪 Sample URLs (first 10):")
-    for u, lm in final[:10]:
-        print(f"   • {u} | lastmod={lm}")
-
-    # Host & path histograms
-    host_counts = Counter(urlparse(u).netloc.lower().rstrip(".") for u, _ in final)
-    print("🏷 Hostname counts:")
-    for h, c in host_counts.most_common():
-        print(f"   {h}: {c}")
-
-    path_counts = Counter(urlparse(u).path.split("/")[1] or "/" for u, _ in final)
-    print("🗂 Top-level path segment counts:")
-    for p, c in path_counts.most_common(15):
-        print(f"   /{p}: {c}")
-
-    return final
-
-def is_probably_html(url: str) -> bool:
-    path = urlparse(url).path.lower()
-    _, ext = os.path.splitext(path)
-    return ext == "" or ext not in EXCLUDE_EXTENSIONS
+class DocumentEntry(BaseModel):
+    url: str
+    canonical: str
+    title: str
+    description: str
+    headings: List[Heading]
+    word_count: int
+    keywords: List[str]
+    lastmod: Optional[str]
 
 
-def load_robots_for(urls):
-    """Load robots.txt per host (best effort)."""
-    print("🤖 Loading robots.txt per host...")
-    per_host = {}
-    hosts = sorted({urlparse(u).netloc for u, _ in urls})
-    for host in hosts:
-        if not host:
-            print("   ⚠️ Skipping robots load for empty host (should not happen with absolute URLs)")
-            per_host[host] = None
+@dataclass
+class SitemapLocation:
+    url: str
+    lastmod: Optional[str]
+
+
+def fetch_url(url: str, session: requests.Session) -> Response:
+    response = session.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response
+
+
+def parse_sitemap(content: str, base_url: str) -> List[SitemapLocation]:
+    root = ET.fromstring(content)
+    namespace = ""
+    if root.tag.startswith("{"):
+        namespace = root.tag.split("}", 1)[0] + "}"
+
+    if root.tag == f"{namespace}sitemapindex":
+        locations: List[SitemapLocation] = []
+        for child in root.findall(f"{namespace}sitemap"):
+            loc = child.findtext(f"{namespace}loc")
+            if not loc:
+                continue
+            if not urlparse(loc).netloc:
+                loc = urljoin(base_url, loc)
+            lastmod = child.findtext(f"{namespace}lastmod")
+            locations.extend(fetch_sitemap_locations(loc))
+        return locations
+
+    locations = []
+    for url_el in root.findall(f"{namespace}url"):
+        loc = url_el.findtext(f"{namespace}loc")
+        if not loc:
             continue
-        robots_url = f"https://{host}/robots.txt"
-        rp = robotparser.RobotFileParser()
-        try:
-            rp.set_url(robots_url)
-            rp.read()
-            per_host[host] = rp
-            print(f"   ✅ robots.txt loaded for {host}")
-        except Exception as e:
-            per_host[host] = None
-            print(f"   ⚠️ robots.txt load failed for {host}: {e}")
-    return per_host
+        if not urlparse(loc).netloc:
+            loc = urljoin(base_url, loc)
+        lastmod = url_el.findtext(f"{namespace}lastmod")
+        locations.append(SitemapLocation(loc, lastmod))
+    return locations
 
 
-def allowed_by_robots(url: str, robots_map) -> bool:
-    host = urlparse(url).netloc
-    rp = robots_map.get(host)
-    if not rp:
-        return True  # be permissive if we can’t load
-    return rp.can_fetch("*", url)
+def fetch_sitemap_locations(sitemap_url: str) -> List[SitemapLocation]:
+    with requests.Session() as session:
+        session.headers["User-Agent"] = USER_AGENT
+        response = fetch_url(sitemap_url, session)
+    content = response.text
+    parsed = urlparse(sitemap_url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    return parse_sitemap(content, base_url)
 
 
-def scrape_with_requests(url: str):
-    try:
-        resp = requests.get(url, timeout=20, headers={"User-Agent": "SortedDocsIndexer/1.0"})
-        status = resp.status_code
-        if status >= 400:
-            print(f"   ❌ HTTP {status} for {url}")
-            return {"url": url, "error": f"http_{status}"}
-        soup = BeautifulSoup(resp.text, "html.parser")
-        return extract_fields(soup, url)
-    except Exception as e:
-        return {"url": url, "error": f"requests_exc::{e}"}
+def extract_text_nodes(soup: BeautifulSoup) -> str:
+    for element in soup(["script", "style", "noscript"]):
+        element.decompose()
+    return soup.get_text(separator=" ", strip=True)
 
 
-def scrape_with_selenium(driver, url: str):
-    try:
-        driver.get(url)
-        time.sleep(0.75)
-        soup = BeautifulSoup(driver.page_source, "html.parser")
-        return extract_fields(soup, url)
-    except Exception as e:
-        return {"url": url, "error": f"selenium_exc::{e}"}
-    
-def extract_fields(soup: BeautifulSoup, url: str) -> dict:
-    title = (soup.title.string or "").strip() if soup.title else ""
-    meta_desc = ""
-    md = soup.find("meta", attrs={"name": "description"})
-    if md and md.get("content"):
-        meta_desc = md["content"].strip()
+def derive_keywords(text: str) -> List[str]:
+    raw_tokens = re.findall(r"[A-Za-z0-9|_-]+", text.lower())
+    counter = Counter(raw_tokens)
+    most_common = [token for token, _ in counter.most_common(KEYWORD_COUNT)]
+    return most_common
 
-    # canonical (handle rel being list or string)
-    canonical = ""
-    link_can = soup.find("link", rel=lambda v: v and ("canonical" in v if isinstance(v, list) else v == "canoni>
-    if link_can and link_can.get("href"):
-        canonical = link_can["href"].strip()
 
-    # headings
-    headings = []
-    for tag in ["h1", "h2", "h3"]:
-        for el in soup.find_all(tag):
-            text = el.get_text(separator=" ", strip=True)
+def extract_headings(soup: BeautifulSoup) -> List[Heading]:
+    headings: List[Heading] = []
+    for tag_name in ("h1", "h2", "h3"):
+        for element in soup.find_all(tag_name):
+            text = element.get_text(strip=True)
             if text:
-                headings.append({"tag": tag, "text": text})
+                headings.append(Heading(tag=tag_name, text=text))
+    return headings
 
-    # naive text length for quick quality gate
-    main_text = soup.get_text(separator=" ", strip=True)
-    word_count = len(re.findall(r"\w+", main_text))
 
-    # compact keyword set from title/desc/headings
-    kw_source = " ".join([title, meta_desc] + [h["text"] for h in headings]).strip()
-    keywords = list({w.lower() for w in kw_source.split() if w})
+def resolve_canonical(url: str, soup: BeautifulSoup) -> str:
+    link = soup.find("link", rel=lambda value: value and "canonical" in value.lower())
+    canonical = link.get("href", "").strip() if link else ""
+    if canonical:
+        parsed = urlparse(canonical)
+        if not parsed.netloc:
+            return urljoin(url, canonical)
+        return canonical
+    return url
 
-    return {
-        "url": url,
-        "canonical": canonical or url,
-        "title": title or "Untitled",
-        "description": meta_desc,
-        "headings": headings,
-        "word_count": word_count,
-        "keywords": keywords,
-    }
 
-# -------------------------------------------------------------------
-# Main
-# -------------------------------------------------------------------
-def main():
-    driver = setup_driver()
-    collected = collect_all_sitemap_urls(SITEMAP_URL)
+def build_document_entry(
+    url: str,
+    html: str,
+    lastmod: Optional[str],
+) -> DocumentEntry:
+    soup = BeautifulSoup(html, "lxml")
+    title = soup.title.string.strip() if soup.title and soup.title.string else ""
+    if not title:
+        h1 = soup.find("h1")
+        title = h1.get_text(strip=True) if h1 else ""
 
-    robots_map = load_robots_for(collected)
+    description_tag = soup.find("meta", attrs={"name": "description"})
+    description = (
+        description_tag.get("content", "").strip() if description_tag else ""
+    )
 
-    all_docs = []
-    errors = []
+    text = extract_text_nodes(soup)
+    word_count = len(text.split())
+    keywords = derive_keywords(text)
 
-    # Skip non-HTML-like URLs, but log them
-    candidates = []
-    for u, lastmod in collected:
-        if is_probably_html(u):
-            candidates.append((u, lastmod))
-        else:
-            print(f"   ⛔ Skipping non-HTML asset: {u}")
+    return DocumentEntry(
+        url=url,
+        canonical=resolve_canonical(url, soup),
+        title=title,
+        description=description,
+        headings=extract_headings(soup),
+        word_count=word_count,
+        keywords=keywords,
+        lastmod=lastmod,
+    )
 
-    print(f"🔍 Will attempt to scrape {len(candidates)} pages")
 
-    for idx, (url, lastmod) in enumerate(candidates, 1):
-        print(f"\n[{idx}/{len(candidates)}] ➡️ {url}")
-        if not allowed_by_robots(url, robots_map):
-            print("   🚫 Blocked by robots.txt")
-            errors.append({"url": url, "error": "robots_blocked"})
-            continue
+def iterate_page_metadata(
+    sitemap_url: str,
+    limit: Optional[int],
+) -> Iterable[DocumentEntry]:
+    locations = fetch_sitemap_locations(sitemap_url)
+    if limit is not None:
+        locations = locations[:limit]
 
-        result = scrape_with_selenium(driver, url) if driver else scrape_with_requests(url)
+    with requests.Session() as session:
+        session.headers["User-Agent"] = USER_AGENT
+        for location in locations:
+            try:
+                response = fetch_url(location.url, session)
+            except requests.RequestException as exc:
+                logging.warning("Failed to fetch %s: %s", location.url, exc)
+                continue
+            try:
+                yield build_document_entry(location.url, response.text, location.lastmod)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("Failed to parse %s: %s", location.url, exc)
 
-        if result and "error" not in result:
-            if lastmod:
-                result["lastmod"] = lastmod
-            all_docs.append(result)
-            print(f"   ✅ Scraped: title='{result.get('title','')[:80]}' | words={result.get('word_count')}")
-        else:
-            err = result if result else {"url": url, "error": "unknown"}
-            errors.append(err)
-            print(f"   ❌ Failed: {err.get('error')}")
 
-        time.sleep(REQUEST_DELAY_SEC)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Scrape Sorted documentation pages and emit JSON metadata."
+    )
+    parser.add_argument(
+        "--sitemap",
+        default="https://docs.sorted.com/sitemap.xml",
+        help="Sitemap URL to seed the crawl.",
+    )
+    parser.add_argument(
+        "--output",
+        default="sorted_docs.json",
+        help="Path to the JSON output file.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit the number of pages processed (useful for testing).",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Adjust logging verbosity.",
+    )
+    return parser.parse_args()
 
-    if driver:
-        driver.quit()
 
-    # Output
-    with open(OUTPUT_FILE, "w") as f:
-        json.dump(all_docs, f, indent=2)
-    with open(ERRORS_FILE, "w") as f:
-        json.dump(errors, f, indent=2)
+def main() -> None:
+    load_dotenv()
+    args = parse_args()
+    logging.basicConfig(level=args.log_level, format="%(levelname)s %(message)s")
 
-    # Summary
-    print("\n📦 SUMMARY")
-    print(f"   ✅ Indexed: {len(all_docs)}")
-    print(f"   ❌ Errors:  {len(errors)}")
-    host_counts = Counter(urlparse(d["url"]).netloc for d in all_docs)
-    print("   Hosts:", dict(host_counts))
-    seg_counts = Counter(urlparse(d["url"]).path.split("/")[1] or "/" for d in all_docs)
-    print("   Top segments:", dict(seg_counts))
-    print(f"\n💾 Saved docs to: {OUTPUT_FILE}")
-    print(f"   Error log to: {ERRORS_FILE}")
+    entries = list(iterate_page_metadata(args.sitemap, args.limit))
+    with open(args.output, "w", encoding="utf-8") as handle:
+        json.dump([entry.dict() for entry in entries], handle, indent=2, ensure_ascii=False)
+    logging.info("Wrote %d entries to %s", len(entries), args.output)
+
 
 if __name__ == "__main__":
     main()
